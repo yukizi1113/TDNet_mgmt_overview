@@ -13,6 +13,7 @@ TDNet（東証適時開示）の**決算短信 XBRL ZIP** から「**経営成�
 | **累積 CSV** | 実行ごとに `zip_url` で重複排除しながら既存 CSV に追記。データが蓄積し続ける |
 | **GitHub 自動 push** | 抽出後に GitHub Contents API で CSV を自動コミット。複数端末からでも重複しない |
 | **`--since-last`** | 既存 CSV の最新日翌日から今日まで自動的に期間を決定。定期実行に最適 |
+| **JPX ticker フィルター** | JPX 上場銘柄リスト（`data_j.xls`）を参照し、ETF・REIT・外国株等（約664銘柄）を自動除外。デフォルト ON |
 | **HTTP 429 対応** | `Retry-After` ヘッダを尊重した待機でレート制限を安全に回避 |
 | **多様な見出しパターン** | 「経営成績等の概況」「業績の概況」「当期の概況」「Results of operations」など 20+ パターンに対応 |
 | **2 段階抽出** | DOM 解析（主）→ 行ベース解析（フォールバック）の 2 段階で取りこぼしを最小化 |
@@ -23,8 +24,10 @@ TDNet（東証適時開示）の**決算短信 XBRL ZIP** から「**経営成�
 ## インストール
 
 ```bash
-pip install requests beautifulsoup4 lxml pandas
+pip install requests beautifulsoup4 lxml pandas xlrd
 ```
+
+- `xlrd` は JPX ticker フィルター（`--jpx-filter`）に必要。未インストールでも動作するが、フィルターが無効になり警告が出ます。
 
 Python 3.10 以上を推奨。
 
@@ -118,6 +121,28 @@ python tdnet_mgmt_overview_scrape.py \
 | `--allow-summary-fallback` | off | `qualitative.htm` 不在時に `summary` 系 HTML も候補化 |
 | `--quiet` | off | 進捗メッセージを抑制 |
 | `--local-zip-glob` | `` | ローカル ZIP の glob パターン（TDNet アクセス不要） |
+
+### JPX ticker フィルター
+
+| オプション | デフォルト | 説明 |
+|-----------|-----------|------|
+| `--jpx-filter` | **ON** | JPX 上場銘柄リストを参照してノイズ銘柄を除外 |
+| `--no-jpx-filter` | — | フィルターを無効化（全銘柄を対象にする） |
+| `--jpx-url` | JPX 公式 URL | 上場銘柄リスト XLS の URL（通常変更不要） |
+
+**除外される市場・商品区分**（`data_j.xls` の D 列）:
+
+| 区分 | 除外理由 |
+|------|---------|
+| ETF・ETN | 投資信託・指数連動商品（事業会社の業績情報なし） |
+| PRO Market | プロ投資家向け市場（決算短信に定性情報が少ない） |
+| プライム（外国株式） | 外国企業（日本語の経営成績概況なし） |
+| スタンダード（外国株式） | 同上 |
+| グロース（外国株式） | 同上 |
+| REIT・ベンチャーファンド・カントリーファンド・インフラファンド | 不動産投資信託等（事業会社とは異なる開示形式） |
+| 出資証券 | 協同組合等の出資証券 |
+
+フィルターは実行時に JPX から `data_j.xls` をダウンロードして適用します（約 4,400 銘柄中 664 銘柄程度が除外対象）。
 
 ---
 
@@ -267,5 +292,5 @@ GH_TOKEN=your_github_token_here
 
 | バージョン | 主な変更 |
 |-----------|---------|
-| v7 | CSV 蓄積機能（`--accumulate`）、`--since-last`、GitHub 自動 push（`--gh-push`）、HTTP 429 対応を追加 |
+| v7 | CSV 蓄積機能（`--accumulate`）、`--since-last`、GitHub 自動 push（`--gh-push`）、HTTP 429 対応、JPX ticker フィルター（`--jpx-filter`）を追加 |
 | v6 | 期間指定（`--days`/`--start-date`/`--end-date`）、複合見出し修正、`extract_method`/`source_html`/`note` 列追加 |

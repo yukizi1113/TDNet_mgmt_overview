@@ -4,7 +4,7 @@
 TDnet開示一覧から「決算短信」かつ「XBRL(ZIP)あり」を対象に、
 ZIP内の定性情報（qualitative.htm 等）から「経営成績等の概況」相当テキストを抽出してCSV出力する。
 
-v7 (accumulation + GitHub auto-push):
+v7 (accumulation + GitHub auto-push + JPX ticker filter):
 - --accumulate (default ON): 既存CSVにzip_urlで重複排除しながら追記
 - --since-last: 既存CSVの最新日翌日から今日まで自動で期間を決定
 - --gh-push / --gh-token / --gh-owner / --gh-repo / --gh-branch / --gh-csv-path:
@@ -12,6 +12,9 @@ v7 (accumulation + GitHub auto-push):
     push前にGitHub上の最新CSVをpullしてからマージするため、複数端末から実行しても重複しない。
 - HTTP 429 (Too Many Requests) への Retry-After 対応
 - デフォルト出力ファイル名を accumulate ON 時は tdnet_mgmt_overview.csv に統一
+- --jpx-filter (default ON): JPX上場銘柄リスト(data_j.xls)を参照し、以下の区分を取得対象から除外:
+    ETF・ETN / PRO Market / プライム（外国株式）/ スタンダード（外国株式）/
+    グロース（外国株式）/ REIT・ベンチャーファンド・カントリーファンド・インフラファンド / 出資証券
 
 v6 (inherited):
 - 期間取得（--start-date/--end-date, --days）対応
@@ -46,6 +49,22 @@ from bs4.element import Tag
 
 BASE = "https://www.release.tdnet.info/inbs/"
 UA = "Mozilla/5.0 (compatible; tdnet-mgmt-overview-scraper/7.0; +https://example.invalid)"
+
+JPX_LISTED_URL = (
+    "https://www.jpx.co.jp/markets/statistics-equities/misc/"
+    "tvdivq0000001vg2-att/data_j.xls"
+)
+
+# 市場・商品区分のうち取得対象から除外するカテゴリ
+JPX_EXCLUDE_TYPES: frozenset = frozenset([
+    "ETF・ETN",
+    "PRO Market",
+    "プライム（外国株式）",
+    "スタンダード（外国株式）",
+    "グロース（外国株式）",
+    "REIT・ベンチャーファンド・カントリーファンド・インフラファンド",
+    "出資証券",
+])
 
 _FIN_RESULTS_PATTERNS = [
     re.compile(r"決算短信"),
@@ -224,6 +243,90 @@ def gh_push_csv(
         payload["sha"] = sha
     r = requests.put(url, headers=headers, json=payload, timeout=60)
     r.raise_for_status()
+
+
+# ──────────────────────────────────────────
+# JPX ticker filter
+# ──────────────────────────────────────────
+
+def _normalize_ticker_str(v) -> Optional[str]:
+    """Convert ticker value from XLS (float like 1301.0 or string like '130A') to 4-char string."""
+    if v is None:
+        return None
+    s = str(v).strip().upper()
+    if not s or s in ("NAN", "NONE", ""):
+        return None
+    # Excel numeric artifact: 1301.0 → "1301"
+    if re.fullmatch(r"\d+\.0", s):
+        s = s[:-2]
+    if re.fullmatch(r"\d{4}", s):
+        return s
+    if re.fullmatch(r"\d{3}[A-Z0-9]", s):
+        return s
+    if re.fullmatch(r"\d{4}[A-Z]", s):
+        return s
+    return None
+
+
+def build_excluded_tickers(
+    url: str = JPX_LISTED_URL,
+    session: Optional[requests.Session] = None,
+    exclude_types: frozenset = JPX_EXCLUDE_TYPES,
+    verbose: bool = True,
+) -> frozenset:
+    """JPX上場銘柄リスト(data_j.xls)をダウンロードし、除外対象ticker集合を返す。
+
+    - Column B (index 1): 証券コード
+    - Column D (index 3): 市場・商品区分
+    Row 0 はヘッダ行、Row 1 以降がデータ。
+
+    xlrd が未インストールの場合は空の frozenset を返し、警告を出す。
+    """
+    try:
+        import xlrd  # noqa: F401 – optional dependency
+    except ImportError:
+        print(
+            "[warn] JPX filter: xlrd not installed. "
+            "Run `pip install xlrd` to enable ticker filtering. "
+            "Proceeding without filter.",
+            file=sys.stderr,
+        )
+        return frozenset()
+
+    try:
+        import xlrd as _xlrd
+
+        sess = session or requests.Session()
+        sess.headers.setdefault("User-Agent", UA)
+        r = sess.get(url, timeout=60)
+        r.raise_for_status()
+
+        wb = _xlrd.open_workbook(file_contents=r.content)
+        ws = wb.sheet_by_index(0)
+
+        excluded: set = set()
+        for i in range(1, ws.nrows):  # row 0 = header
+            raw_code = ws.cell_value(i, 1)   # Column B
+            raw_type = ws.cell_value(i, 3)   # Column D
+            mtype = str(raw_type).strip() if raw_type else ""
+            if mtype not in exclude_types:
+                continue
+            t = _normalize_ticker_str(raw_code)
+            if t:
+                excluded.add(t)
+
+        result = frozenset(excluded)
+        if verbose:
+            print(
+                f"[JPX filter] loaded {ws.nrows - 1} listings → "
+                f"{len(result)} tickers excluded "
+                f"({', '.join(sorted(exclude_types)[:3])}…)"
+            )
+        return result
+
+    except Exception as e:
+        print(f"[warn] JPX filter: failed to load excluded tickers: {e}", file=sys.stderr)
+        return frozenset()
 
 
 # ──────────────────────────────────────────
@@ -777,6 +880,7 @@ def run_range(
     descending_days: bool = False,
     verbose: bool = True,
     allow_summary_fallback: bool = False,
+    excluded_tickers: Optional[frozenset] = None,
 ) -> pd.DataFrame:
     session = requests.Session()
     session.headers.update({"User-Agent": UA})
@@ -792,6 +896,13 @@ def run_range(
     for x in all_items:
         dedup[x["zip_url"]] = x
     items = list(dedup.values())
+
+    # JPX filter: exclude ETF・ETN / REITs / foreign stocks / etc.
+    if excluded_tickers:
+        before = len(items)
+        items = [it for it in items if _normalize_ticker_str(it["code"]) not in excluded_tickers]
+        if verbose:
+            print(f"[JPX filter] {before} → {len(items)} items (excluded {before - len(items)})")
 
     rows = []
     total = len(items)
@@ -1017,6 +1128,14 @@ def main(argv=None):
                     help="qualitative不在時にsummary系HTMLも抽出対象化")
     ap.add_argument("--quiet", action="store_true", help="進捗メッセージを抑制")
 
+    # JPX ticker filter
+    ap.add_argument("--jpx-filter", default=True, action="store_true",
+                    help="JPX上場銘柄リストを参照してETF・REIT・外国株等を除外【default: ON】")
+    ap.add_argument("--no-jpx-filter", dest="jpx_filter", action="store_false",
+                    help="JPXフィルターを無効化（全銘柄を対象にする）")
+    ap.add_argument("--jpx-url", type=str, default=JPX_LISTED_URL,
+                    help="JPX上場銘柄リストのURL（通常変更不要）")
+
     # Local ZIP mode
     ap.add_argument("--local-zip-glob", type=str, default="",
                     help="ローカルZIPをglob指定して検証（TDNetアクセス不要）")
@@ -1072,6 +1191,14 @@ def main(argv=None):
     if not args.quiet:
         print(f"Scraping {start.isoformat()} to {end.isoformat()} ...")
 
+    # ── Step 2.5: Build JPX exclusion set ──
+    excluded_tickers: Optional[frozenset] = None
+    if args.jpx_filter:
+        excluded_tickers = build_excluded_tickers(
+            url=args.jpx_url,
+            verbose=not args.quiet,
+        )
+
     # ── Step 3: Scrape new data ──
     df_new = run_range(
         start=start,
@@ -1081,6 +1208,7 @@ def main(argv=None):
         descending_days=args.desc,
         verbose=not args.quiet,
         allow_summary_fallback=args.allow_summary_fallback,
+        excluded_tickers=excluded_tickers,
     )
 
     # ── Step 4: Merge ──
